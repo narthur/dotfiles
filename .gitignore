@@ -235,3 +235,8 @@ bin/migrate-token-logs
 
 # Podman machine state (contains SSH keys)
 .config/containers/
+.claude/uploads/
+.claude/policy-limits.json*
+.claude/remote-settings.json*
+.claude/*.log
+.config/rex/*.backup
