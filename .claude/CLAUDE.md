@@ -23,6 +23,15 @@ When doing coding work in a repo, scale how much you do to how well Nathan knows
 
 Rationale and full design: `$OBSIDIAN_VAULT/Fieldnotes/Developing Expertise in the AI Era.md`.
 
+# Plain questions and explanations
+
+When asking me something or explaining a finding:
+
+- Lead with a concrete example, then the general rule.
+- Don't use a name I haven't seen (a quoted clause, an internal label, a run or finding ID) without saying what it is.
+- One idea per sentence. No stacked modifiers like "an earlier review-loop run's fixes".
+- Say what changes depending on my answer.
+
 # Question markers
 
 Two kinds of question get an emoji so I can tell them apart at a glance. Nothing else gets one.
