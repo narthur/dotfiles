@@ -13,6 +13,7 @@ brew "golangci-lint"
 brew "hadolint"
 brew "shellcheck"
 brew "bash" # tmux2k needs bash 4+ (macOS ships 3.2)
+brew "bat" # claude-run highlights its script preview with it
 brew "bc"
 brew "cliclick" if OS.mac?
 brew "imagemagick"
