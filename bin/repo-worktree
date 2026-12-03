@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# repo-worktree <repo> <name> — create <repo>/.claude/worktrees/<name> on a new
+# branch worktree-<name> from the repo's HEAD, seed it, and print its path.
+#
+# <repo> is a directory under ~/code, given by name (taskratchet) or by path.
+# Used by builders spawned from the cross-repo planner session in ~/code, where
+# `isolation: worktree` can't target another repo. Same location and branch
+# naming as Claude Code's own worktrees, so existing ignores and cleanup apply.
+# Stdout is only the path; everything else goes to stderr.
+#
+# Docs: Obsidian Fieldnotes → "Planner-Judge-Builder Agent Setup",
+# section "Cross-repo planner in ~/code".
+set -euo pipefail
+
+die() { echo "repo-worktree: $*" >&2; exit 1; }
+
+[ $# -eq 2 ] || die "usage: repo-worktree <repo> <name>"
+code="${REPO_WORKTREE_ROOT:-$HOME/code}"  # override for tests only
+repo="$1" name="$2"
+
+case "$repo" in
+  /*|.*|~*) ;;
+  *) repo="$code/$repo" ;;
+esac
+[ -d "$repo" ] || die "no such directory: $repo"
+repo="$(cd "$repo" && pwd -P)"
+code="$(cd "$code" && pwd -P)"
+[ "$(dirname "$repo")" = "$code" ] || die "$repo is not a directory directly under $code"
+
+top="$(git -C "$repo" rev-parse --show-toplevel 2>/dev/null)" || die "$repo is not a git repository"
+[ "$top" = "$repo" ] || die "$repo is not the root of its repository ($top is)"
+
+[[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "name must be letters, digits, '.', '_' or '-': $name"
+wt="$repo/.claude/worktrees/$name"
+branch="worktree-$name"
+[ ! -e "$wt" ] || die "$wt already exists"
+! git -C "$repo" show-ref --verify --quiet "refs/heads/$branch" || die "branch $branch already exists in $repo"
+
+# Keep the worktree out of the main checkout's status, as the per-repo setup does.
+if ! git -C "$repo" check-ignore -q .claude/worktrees/x; then
+  exclude="$(git -C "$repo" rev-parse --git-common-dir)"
+  case "$exclude" in /*) ;; *) exclude="$repo/$exclude" ;; esac
+  mkdir -p "$exclude/info"
+  echo ".claude/worktrees/" >> "$exclude/info/exclude"
+  echo "repo-worktree: added .claude/worktrees/ to $exclude/info/exclude" >&2
+fi
+
+git -C "$repo" worktree add -b "$branch" "$wt" HEAD >&2
+
+if [ -x "$HOME/bin/worktree-seed" ]; then
+  "$HOME/bin/worktree-seed" "$wt" >&2 || echo "repo-worktree: worktree-seed failed; worktree created unseeded" >&2
+fi
+
+echo "$wt"
