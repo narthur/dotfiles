@@ -15,5 +15,6 @@ printf '%s' "$line" > "$HOME/.claude/usage-cache"
 # Machine-readable copy for skills that pace themselves (pilot). Includes resets_at
 # when CC provides it. ponytail: verbatim dump, no schema of our own to keep in sync.
 jq -c '.rate_limits // {}' <<<"$in" > "$HOME/.claude/usage-cache.json"
-# Print nothing: quota is shown in tmux (via ~/.claude/scripts/tmux-ccusage.sh),
-# not in Claude Code's own status line. This hook exists only to refresh the cache.
+# Quota is shown in tmux (via ~/.claude/scripts/tmux-ccusage.sh), not here.
+# The status line shows this session's task list (see claude-tasks in narthur/skills).
+"$HOME/code/skills/bin/claude-tasks" show <<<"$in" || true
