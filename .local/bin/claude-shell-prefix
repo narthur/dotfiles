@@ -1,0 +1,11 @@
+#!/bin/sh
+# CLAUDE_CODE_SHELL_PREFIX target: Claude Code passes each Bash-tool command and hook as ONE string.
+# Run it in a shell capped at utility QoS so builds/tests don't make other apps lag, while the claude UI stays at normal priority.
+# Off macOS (no taskpolicy) fall back to nice, so commands still run instead of every one failing.
+if [ $# -eq 1 ]; then
+  set -- "${SHELL:-/bin/sh}" -c "$1"
+fi
+if [ -x /usr/sbin/taskpolicy ]; then
+  exec /usr/sbin/taskpolicy -c utility "$@"
+fi
+exec nice -n 10 "$@"

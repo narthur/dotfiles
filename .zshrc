@@ -56,4 +56,5 @@ eval "$(atuin init zsh)"
 # Disable Claude Code mouse click capture (stops accidental prompt submits; keeps scroll + restores terminal link/text selection)
 export CLAUDE_CODE_DISABLE_MOUSE_CLICKS=1
 
-alias claude='taskpolicy -c utility claude'
+# Claude's UI runs at normal priority so typing stays responsive; only the commands it runs (tests, builds) are capped at utility QoS
+export CLAUDE_CODE_SHELL_PREFIX="$HOME/.local/bin/claude-shell-prefix"

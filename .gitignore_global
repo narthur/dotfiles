@@ -42,3 +42,5 @@ __pycache__/
 .code-analysis/
 
 **/.claude/.cc-writes/
+
+**/.claude/settings.local.json
