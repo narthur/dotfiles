@@ -73,6 +73,7 @@ cask "libreoffice"
 cask "numi"
 cask "obsidian"
 cask "proton-mail"
+cask "proton-mail-bridge" # local IMAP/SMTP for linkedin-forward (Fieldnotes: LinkedIn Alert Forwarding via Proton Bridge)
 cask "proton-pass"
 cask "signal"
 cask "slack"
