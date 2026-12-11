@@ -30,7 +30,7 @@ get_untracked_both() {
     comm -12 \
       <(git -C ~ --git-dir="$dotfiles_dir"   --work-tree="$HOME" ls-files -o --exclude-standard -- $paths | sort) \
       <(git -C ~ --git-dir="$dotprivate_dir" --work-tree="$HOME" ls-files -o --exclude-standard -- $paths | sort) \
-    | drop_symlinks
+    | drop_symlinks | drop_binaries
 }
 
 # Drop paths that are symlinks. A symlinked entry is homed in another repo
@@ -45,6 +45,19 @@ drop_symlinks() {
     local f
     while IFS= read -r f; do
         [[ -L "$HOME/$f" ]] || printf '%s\n' "$f"
+    done
+}
+
+# Drop non-empty binary files. .local/bin mixes hand-written scripts (tracked)
+# with installed executables (uv, buzz, ...); it used to be gitignored wholesale,
+# which hid new scripts from this check (linkedin-forward, secret, where-tracked
+# all went unreported). A compiled binary is never a dotfile, so filter by
+# content instead of by path. grep -I treats a file with a NUL byte as binary.
+drop_binaries() {
+    local f
+    while IFS= read -r f; do
+        [[ -f "$HOME/$f" && -s "$HOME/$f" ]] && ! grep -Iq . "$HOME/$f" && continue
+        printf '%s\n' "$f"
     done
 }
 

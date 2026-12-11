@@ -1,0 +1,42 @@
+#!/bin/bash
+# where-tracked: say which git repos track each path — dotfiles, dotprivate,
+# and any ordinary repo the path sits in. Always prints an explicit answer.
+# Exit 0 if every path is tracked somewhere, 1 if any isn't, 2 on errors.
+set -u
+[ $# -ge 1 ] || { echo "usage: where-tracked <path>..." >&2; exit 2; }
+
+status=0
+for arg in "$@"; do
+  parent=$(cd "$(dirname "$arg")" 2>/dev/null && pwd -P) || { echo "$arg: parent dir not found" >&2; status=2; continue; }
+  p="$parent/$(basename "$arg")"
+  hits=()
+
+  # check <label> <git args...>: record a hit if the repo tracks anything at $p
+  check() {
+    local label=$1; shift
+    local out
+    out=$(git "$@" ls-files -- "$p" 2>&1) || { echo "$arg: $label check failed: $out" >&2; status=2; return; }
+    [ -n "$out" ] || return
+    hits+=("$label (since $(git "$@" log --reverse --format=%ad --date=short -- "$p" | head -1))")
+  }
+
+  case "$p" in "$HOME"/*)
+    for gd in "$HOME/.dotfiles" "$HOME/.dotfiles-private"; do
+      [ -d "$gd" ] && check "$(basename "$gd")" -C "$HOME" --git-dir="$gd" --work-tree="$HOME"
+    done ;;
+  esac
+
+  dir=$p; [ -d "$dir" ] || dir=$parent
+  if top=$(env -u GIT_DIR -u GIT_WORK_TREE git -C "$dir" rev-parse --show-toplevel 2>/dev/null); then
+    check "$(git -C "$top" remote get-url origin 2>/dev/null || echo "$top")" -C "$top"
+  fi
+
+  if [ ${#hits[@]} -eq 0 ]; then
+    echo "$arg: untracked (checked dotfiles, dotfiles-private${top:+, $top})"
+    [ $status -eq 0 ] && status=1
+  else
+    printf '%s: %s\n' "$arg" "$(IFS=';'; echo "${hits[*]}" | sed 's/;/; /g')"
+  fi
+  unset top
+done
+exit $status

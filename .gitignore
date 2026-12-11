@@ -70,8 +70,10 @@ obsidian-backup-*.tgz
 *.bak-*
 *.v2-backup
 
-# Machine-local binaries, state and logs
-.local/bin/
+# Machine-local state and logs. .local/bin is deliberately NOT ignored: it holds
+# tracked scripts, and ignoring it hid new ones from dotfiles-sync's check-routing.
+# Installed binaries there are filtered out by content (drop_binaries in routing.sh).
+.local/bin/__pycache__/
 .local/share/
 .local/state/
 .local/log/
@@ -240,3 +242,15 @@ bin/migrate-token-logs
 .claude/remote-settings.json*
 .claude/*.log
 .config/rex/*.backup
+
+# ~/code holds project repos and pnpm's store; only the shared Claude config at
+# its top is a dotfile. Without this, check-routing scanned all of ~/code (99k paths).
+/code/*
+!/code/CLAUDE.md
+!/code/.claude/
+
+# Claude Code runtime state
+.claude/skills/.trash/
+.claude/session-env/
+.claude/claude-run/
+scheduled_tasks.lock
