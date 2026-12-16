@@ -106,6 +106,15 @@ obsidian-backup-*.tgz
 .claude/skills/k2/
 .claude/skills/nextjs-on-cloudflare/
 .claude/skills/workers-profiling/
+.claude/skills/artifacts/
+.claude/skills/cloudflare-app-bootstrap/
+.claude/skills/flagship/
+.claude/skills/frameworks-on-cloudflare/
+.claude/skills/programmable-flow-protection/
+.claude/skills/workers-development/
+# Harness and plugin runtime state
+.claude/rm-guard/
+.claude/cc-plugin-buddy/
 .claude/hooks/logs/
 fires.log
 *.md5
