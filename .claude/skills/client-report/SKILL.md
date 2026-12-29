@@ -110,7 +110,7 @@ The script outputs labeled sections to stdout:
 - `=== <user> MERGED PRS ===` — one JSON object per line (PRs merged within the period)
 - `=== <user> ASSIGNED ISSUES ===` — one JSON object per line (open issues assigned to user)
 - `=== <user> ISSUE EDITS ===` — one JSON object per line (issues whose body was edited by the user during the period, detected via GraphQL `userContentEdits`). Each object has `{repo, number, title, url, lastEditedAt, edits: [{editedAt, editor}]}`.
-- `=== <user> TIME ===` — JSON array of `{taskName, projectName, clientName, hours, notes, date}` objects, or `[]`
+- `=== <user> TIME ===` — JSON array of `{taskName, projectName, clientName, hours, billable, notes, date}` objects, or `[]`. Only entries with `billable: true` count toward billable hours; list the others in the Time section, labelled not billable.
 
 **Interpreting event types** (same logic as daily-standup):
 - `PullRequestEvent` + `action: "opened"` → user opened a PR

@@ -14,7 +14,7 @@
 #   === <user> MERGED PRS ===        — one JSON object per line (PRs merged within the period)
 #   === <user> ASSIGNED ISSUES ===   — one JSON object per line (open issues assigned to user)
 #   === <user> ISSUE EDITS ===       — one JSON object per line (issues edited by user in period)
-#   === <user> TIME ===              — JSON array of time entries (or [] if unavailable)
+#   === <user> TIME ===              — JSON array of time entries, each with `billable` (or [] if unavailable)
 
 set -euo pipefail
 
@@ -63,7 +63,8 @@ if [[ -n "${NARTHBUGZ_EMAIL:-}" && -n "${NARTHBUGZ_TOKEN:-}" ]]; then
   AUTH_HEADER="Basic $(echo -n "${NARTHBUGZ_EMAIL}:${NARTHBUGZ_TOKEN}" | base64 | tr -d '\n')"
 fi
 
-TMPDIR_DATA=$(mktemp -d)
+# Explicit template: bare `mktemp -d` ignores TMPDIR on macOS and fails in the sandbox.
+TMPDIR_DATA=$(mktemp -d "${TMPDIR:-/tmp}/fetch-client-data.XXXXXX")
 trap 'rm -rf "$TMPDIR_DATA"' EXIT
 
 # jq filter: extract and normalize relevant event types from a repo's event stream.
@@ -138,7 +139,7 @@ for i in "${!MEMBERS_GITHUB[@]}"; do
       | jq "[.data[]?
           | select(.startTime[:10] >= \"${PERIOD_START}\" and .startTime[:10] <= \"${PERIOD_END}\")
           | select(.clientName == \"${NARTHBUGZ_CLIENT_NAME}\")
-          | {taskName, projectName, clientName, hours, notes, date: .startTime[:10]}]" \
+          | {taskName, projectName, clientName, hours, billable, notes, date: .startTime[:10]}]" \
       > "$TMPDIR_DATA/${gh_user}_time" 2>&1 &
   else
     echo '[]' > "$TMPDIR_DATA/${gh_user}_time"

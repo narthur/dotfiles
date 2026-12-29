@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""judge-report: how often the planner's pre-builder judge rejects Agent spawns.
+
+Reads every Claude Code transcript (~/.claude/projects/**/*.jsonl), pairs each
+Agent tool_use with its tool_result, and dedupes by tool_use_id, because
+compaction and subagent transcripts repeat entries.
+
+- Rejection: a tool_result that starts with "PreToolUse:Agent hook error"
+  (the judge hook in ~/.claude/agents/planner.md said no). Results that only
+  quote that text, such as a subagent report about rejections, don't count.
+- Pass: a `subagent_type: builder` call whose result is neither a rejection
+  nor some other error.
+- Error: any other is_error result (interrupted, tool failure). Counted, not
+  a pass.
+The Stop hook's "Agent hook condition was not met: Undisclosed..." text is
+not attached to an Agent call, so it never enters these counts.
+
+Builder-brief rejections and rejections of other subagent types (mostly
+general-purpose spawns re-sent as builders) are shown separately. A rejection
+whose tool_use can't be found (lost to compaction) is listed as type "unknown".
+Dates are the UTC date of the tool_use. Weeks start on Monday.
+Transcripts older than cleanupPeriodDays (default 30) are deleted by Claude
+Code, so the report can only reach back that far.
+
+Usage: judge-report [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--root DIR]
+"""
+import argparse
+import datetime as dt
+import glob
+import json
+import os
+import sys
+from collections import defaultdict
+
+MARK = "PreToolUse:Agent hook error"
+PREFIXES = (MARK + ":", "Agent hook condition was not met:")
+
+
+def text_of(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(b.get("text", "") for b in content if isinstance(b, dict))
+    return ""
+
+
+def is_rejection(text):
+    # Must lead the result: a subagent report or grep output that merely quotes
+    # a rejection is not one.
+    return text.lstrip().startswith(MARK)
+
+
+def reason_of(text):
+    t = text[text.find(MARK):] if MARK in text else text
+    for p in PREFIXES:
+        if t.startswith(p):
+            t = t[len(p):].lstrip()
+    return " ".join(t.split())
+
+
+def scan(root):
+    """Return {tool_use_id: call} for every Agent call, with its outcome."""
+    calls, results = {}, {}
+    for path in sorted(glob.glob(os.path.join(root, "**", "*.jsonl"), recursive=True)):
+        rel = os.path.relpath(path, root)
+        is_sub = "/subagents/" in path
+        try:
+            fh = open(path, encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
+                # Cheap prefilter before parsing JSON.
+                has_use = '"tool_use"' in line and ('"Agent"' in line or '"Task"' in line)
+                if not (has_use or '"tool_result"' in line):
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(d, dict):
+                    continue
+                content = (d.get("message") or {}).get("content")
+                if not isinstance(content, list):
+                    continue
+                for b in content:
+                    if not isinstance(b, dict):
+                        continue
+                    if b.get("type") == "tool_use" and b.get("name") in ("Agent", "Task"):
+                        tid = b.get("id")
+                        prev = calls.get(tid)
+                        # Prefer the main session file over a subagent copy.
+                        if tid and (prev is None or (prev["is_sub"] and not is_sub)):
+                            inp = b.get("input") or {}
+                            calls[tid] = dict(
+                                ts=d.get("timestamp") or "", file=rel, is_sub=is_sub,
+                                type=inp.get("subagent_type") or "general-purpose",
+                                desc=inp.get("description") or "")
+                    elif b.get("type") == "tool_result":
+                        tid = b.get("tool_use_id")
+                        if tid and tid not in results:
+                            results[tid] = (bool(b.get("is_error")), text_of(b.get("content")),
+                                            d.get("timestamp") or "", rel)
+    for tid, c in calls.items():
+        r = results.get(tid)
+        if r is None:
+            c["outcome"] = "no-result"
+        elif is_rejection(r[1]):
+            c["outcome"], c["reason"] = "rejected", reason_of(r[1])
+        elif r[0]:
+            c["outcome"] = "error"
+        else:
+            c["outcome"] = "pass"
+    # A rejection whose tool_use is gone (compacted away) still counts, as type "unknown".
+    for tid, r in results.items():
+        if tid not in calls and is_rejection(r[1]):
+            calls[tid] = dict(ts=r[2], file=r[3], is_sub="/subagents/" in r[3], type="unknown",
+                              desc="(tool_use not found)", outcome="rejected", reason=reason_of(r[1]))
+    return calls
+
+
+def day(ts):
+    try:
+        return dt.date.fromisoformat(ts[:10])
+    except ValueError:
+        return None
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--since", type=dt.date.fromisoformat, help="first day, YYYY-MM-DD")
+    ap.add_argument("--until", type=dt.date.fromisoformat, help="last day, YYYY-MM-DD")
+    ap.add_argument("--root", default=os.path.expanduser("~/.claude/projects"))
+    a = ap.parse_args(argv)
+
+    rows = []
+    for c in scan(a.root).values():
+        d = day(c["ts"])
+        if d is None or (a.since and d < a.since) or (a.until and d > a.until):
+            continue
+        c["day"] = d
+        rows.append(c)
+    rows.sort(key=lambda c: c["ts"])
+    if not rows:
+        print("No Agent calls found in range.")
+        return 0
+
+    weeks = defaultdict(lambda: defaultdict(int))
+    for c in rows:
+        w = weeks[c["day"] - dt.timedelta(days=c["day"].weekday())]
+        if c["type"] == "builder":
+            w["b_" + c["outcome"]] += 1
+        elif c["outcome"] == "rejected":
+            w["other_rejected"] += 1
+
+    print("Judge report: Agent calls %s to %s (UTC dates)" % (rows[0]["day"], rows[-1]["day"]))
+    print("builder = builder calls with a result (passed + rejected + error)."
+          " other rej = rejections of non-builder spawns.\n")
+    fmt = "%-10s  %7s  %6s  %8s  %5s  %5s  %9s  %9s"
+    print(fmt % ("week of", "builder", "passed", "rejected", "rej %", "error", "no result", "other rej"))
+    tot = defaultdict(int)
+
+    def line(label, w):
+        n = w["b_pass"] + w["b_rejected"] + w["b_error"]
+        pct = "%.0f%%" % (100.0 * w["b_rejected"] / n) if n else "-"
+        print(fmt % (label, n, w["b_pass"], w["b_rejected"], pct, w["b_error"],
+                     w["b_no-result"], w["other_rejected"]))
+
+    for wk in sorted(weeks):
+        line(str(wk), weeks[wk])
+        for k, v in weeks[wk].items():
+            tot[k] += v
+    line("total", tot)
+
+    for title, pick in (("Builder-brief rejections", lambda c: c["type"] == "builder"),
+                        ("Other rejections", lambda c: c["type"] != "builder")):
+        rej = [c for c in rows if c["outcome"] == "rejected" and pick(c)]
+        print("\n%s (%d)" % (title, len(rej)))
+        for c in rej:
+            reason = c["reason"][:150] + ("..." if len(c["reason"]) > 150 else "")
+            kind = "" if c["type"] == "builder" else " [%s]" % c["type"]
+            print("- %s  %s  %s%s\n    %s" % (c["day"], c["file"], c["desc"], kind, reason))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
