@@ -102,6 +102,15 @@ args=(
     --log-level INFO
 )
 
+# Before anything uploads: move new tax/identity/bank documents out of the vault
+# (B2 keeps old versions, so deleting them after an upload is not enough). A scan
+# that can't run doesn't stop the backup, but it does fail the job at the end.
+# macOS only: the scanner and ~/finance live on the laptop.
+scan_rc=0
+if [[ "$(uname)" == Darwin ]]; then
+    OBSIDIAN_VAULT="$VAULT" "$HOME/bin/vault-sensitive-scan" --guard || scan_rc=$?
+fi
+
 # Healthchecks heartbeats are handled by cron-run (slug = obsidian-sync), which
 # wraps this script from launchd. Not `exec`, so the exit status is this
 # script's own and cron-run can act on it.
@@ -110,4 +119,9 @@ if [[ "${1:-}" == "resync" ]]; then
     rclone "${args[@]}" --resync --resync-mode newer
 else
     rclone "${args[@]}"
+fi
+
+if (( scan_rc != 0 )); then
+    echo "obsidian-sync: synced, but the sensitive-file scan failed (exit $scan_rc)" >&2
+    exit 1
 fi
