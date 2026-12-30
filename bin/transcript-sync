@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""Archive podcast transcripts into the Obsidian vault, one note per episode.
+
+Usage: transcript-sync [--days N] [--dry-run] [--test]
+
+Writes to $OBSIDIAN_VAULT/Reference/Feeds/<show>/. Stdlib only.
+Scheduled by com.narthur.transcript-sync through cron-run, so the exit status
+is the monitoring: nonzero means a fetch failed or a show stopped publishing
+transcripts.
+
+- Looks back --days (default 183). An episode with no transcript yet is retried
+  on every run until it leaves that window.
+- <show>/.synced lists the episodes already written, so a note you rename, move
+  or delete is not recreated. Remove its line there to fetch it again.
+- To add a show, add a row to SHOWS. "feed" works for any podcast whose RSS
+  items carry <podcast:transcript> in SRT or VTT.
+- Full transcripts are for personal use: keep them out of anything published.
+  Syntax allows short quotes with credit and a link to the passage.
+"""
+import argparse
+import datetime as dt
+import html
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
+from pathlib import Path
+
+SHOWS = [
+    # name, feed, where the transcript comes from
+    ("Syntax", "https://feed.syntax.fm", "syntax"),
+    ("Beyond Coding", "https://anchor.fm/s/5bb57eac/podcast/rss", "feed"),
+]
+NS = {
+    "podcast": "https://podcastindex.org/namespace/1.0",
+    "content": "http://purl.org/rss/1.0/modules/content/",
+}
+# Titles are typed by hand: "1066: X", but also "1050 - X" and "1017, X".
+NUMBERED = re.compile(r"(\d+)\s*[:,\u2013-]\s*")
+MIN_CHARS = 1000        # anything shorter is an error page or a stub
+PARAGRAPH_SECONDS = 45  # how much subtitle text goes in one paragraph
+
+
+class NoTranscript(Exception):
+    """Not published yet. Try again next run."""
+
+
+def fetch(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "transcript-sync (personal archive)"})
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=60) as res:
+                return res.read(), res.geturl()
+        except urllib.error.HTTPError as e:
+            if e.code == 308 and e.headers.get("Location"):
+                # urllib only follows 308 from Python 3.11, and macOS ships 3.9.
+                return fetch(urllib.parse.urljoin(url, e.headers["Location"]))
+            if e.code < 500 and e.code != 429 or attempt == 2:
+                raise
+        except OSError:
+            if attempt == 2:
+                raise
+        time.sleep(5 * (attempt + 1))
+
+
+def clock(seconds):
+    m, s = divmod(int(seconds), 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02}:{s:02}" if h else f"{m}:{s:02}"
+
+
+def md_escape(text):
+    """Stop spoken text becoming Obsidian tags, wikilinks or HTML."""
+    text = text.replace("<", r"\<").replace("[[", r"\[\[")
+    return re.sub(r"(^|\s)#(?=\w)", r"\1\\#", text)
+
+
+class NotesToMarkdown(HTMLParser):
+    """Show-notes HTML to Markdown. Only the tags podcast feeds really use."""
+
+    def __init__(self):
+        super().__init__()
+        self.out, self.depth, self.href = [], 0, None
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("ul", "ol"):
+            self.depth += 1
+        elif tag == "li":
+            self.out.append("\n" + "  " * (self.depth - 1) + "- ")
+        elif tag == "br":
+            self.out.append("\n")
+        elif tag == "p" and not self.depth:
+            self.out.append("\n\n")
+        elif tag in ("h1", "h2", "h3", "h4"):
+            self.out.append("\n\n### ")
+        elif tag == "a":
+            href = dict(attrs).get("href") or ""
+            self.href = href if href.startswith("http") else None
+            if self.href:
+                self.out.append("[")
+
+    def handle_endtag(self, tag):
+        if tag in ("ul", "ol"):
+            self.depth -= 1
+            if not self.depth:
+                self.out.append("\n\n")
+        elif tag in ("p", "h1", "h2", "h3", "h4") and not self.depth:
+            self.out.append("\n\n")
+        elif tag == "a" and self.href:
+            self.out.append(f"]({self.href})")
+            self.href = None
+
+    def handle_data(self, data):
+        self.out.append(md_escape(re.sub(r"\s+", " ", data)))
+
+
+def show_notes(source):
+    parser = NotesToMarkdown()
+    parser.feed(source)
+    parser.close()
+    text = "".join(parser.out)
+    text = re.sub(r"\n+### Hit us up on Socials.*", "", text, flags=re.S)
+    text = re.sub(r"\[(https?://[^\]]+)\]\(\1\)", r"<\1>", text)
+    text = "\n".join(line.rstrip() for line in text.split("\n"))
+    text = re.sub(r"(?m)^ +(?!\s*- )", "", text)
+    text = re.sub(r"\n*(?:\\#\w+[ \n]*)+$", "", text)  # trailing hashtags
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+PASSAGE = re.compile(r"^\[([\d:]+)\]\((\S+?)#(t-[\w-]+)\) \*\*(.+?):\*\* (.*)$")
+
+
+def parse_syntax(markdown):
+    """syntax.fm's transcript.md -> (transcript url, speakers, body)."""
+    speakers, lines, page, last = [], [], None, None
+    for line in markdown.splitlines():
+        m = PASSAGE.match(line)
+        if m:
+            stamp, page, _, who, text = m.groups()
+            if who not in speakers:
+                speakers.append(who)
+            # Consecutive passages by one speaker keep their times, not the name.
+            name = "" if who == last else f" {who}:"
+            lines.append(f"**[{stamp}]{name}** {md_escape(text)}")
+            last = who
+        elif line.startswith("## "):
+            lines.append("#" + line)
+            last = None
+    return page, speakers, "\n\n".join(lines)
+
+
+def get_syntax(item):
+    number = NUMBERED.match(item.findtext("title", "").strip())
+    if not number:
+        raise NoTranscript  # trailers and the like
+    try:
+        # Any slug redirects to the right one.
+        raw, _ = fetch(f"https://syntax.fm/show/{number[1]}/x/transcript.md")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise NoTranscript
+        raise
+    page, speakers, body = parse_syntax(raw.decode())
+    return {
+        "url": page.rsplit("/", 1)[0] if page else item.findtext("link"),
+        "episode": int(number[1]),
+        "speakers": speakers,
+        "body": body,
+        "hint": f"Machine transcription. Link to a moment with `{page}#t-<seconds>`.",
+    }
+
+
+def parse_subtitles(text):
+    """SRT or VTT -> timestamped paragraphs, broken at sentence ends."""
+    paragraphs, start, words = [], None, []
+    for block in re.split(r"\n\s*\n", text.replace("\r", "")):
+        m = re.search(r"(?:(\d+):)?(\d+):(\d+)[.,]\d+ --> .*\n([\s\S]+)", block)
+        if not m:
+            continue
+        now = int(m[1] or 0) * 3600 + int(m[2]) * 60 + int(m[3])
+        start = now if start is None else start
+        words.append(" ".join(html.unescape(re.sub(r"<[^>]+>", "", m[4])).split()))
+        if now - start >= PARAGRAPH_SECONDS and re.search(r"[.?!]$", words[-1]):
+            paragraphs.append((start, " ".join(words)))
+            start, words = None, []
+    if words:
+        paragraphs.append((start, " ".join(words)))
+    return "\n\n".join(f"**[{clock(s)}]** {md_escape(t)}" for s, t in paragraphs)
+
+
+def get_feed(item):
+    for tag in item.findall("podcast:transcript", NS):
+        if re.search(r"srt|subrip|vtt", tag.get("type", "") + tag.get("url", "")):
+            raw, _ = fetch(tag.get("url"))
+            return {
+                "url": item.findtext("link"),
+                "speakers": [],
+                "body": parse_subtitles(raw.decode("utf-8-sig")),
+                "hint": "Machine transcription, without speaker names.",
+            }
+    raise NoTranscript
+
+
+GETTERS = {"syntax": get_syntax, "feed": get_feed}
+
+
+def file_name(show, title, day, episode):
+    title = re.sub(r"[\[\]#^|\\/:*?\"<>]+", " ", title)
+    title = " ".join(title.split())[:100].strip(" .")
+    return f"{show} {episode or day} - {title}.md"
+
+
+def render(show, title, day, notes, t):
+    meta = {
+        "type": "transcript",
+        "show": show,
+        "title": title,
+        "episode": t.get("episode"),
+        "source": t["url"],
+        "published": str(day),
+        "created": str(dt.date.today()),
+        "speakers": t["speakers"],
+    }
+    # JSON strings and lists are valid YAML, which settles all the quoting.
+    front = "\n".join(
+        f"{k}: {v if k in ('published', 'created') else json.dumps(v, ensure_ascii=False)}"
+        for k, v in meta.items() if v
+    )
+    return f"---\n{front}\n---\n\n{notes}\n\n## Transcript\n\n*{t['hint']}*\n\n{t['body']}\n"
+
+
+def sync(show, feed, kind, root, days, dry_run):
+    """Returns a list of problems, empty when all is well."""
+    folder = root / show
+    ledger = folder / ".synced"
+    done = {l.split("\t")[0] for l in ledger.read_text().splitlines()} if ledger.exists() else set()
+    raw, _ = fetch(feed)
+    items = ET.fromstring(raw).findall("./channel/item")
+    if not items:
+        return [f"{show}: the feed has no episodes"]
+
+    today = dt.datetime.now(dt.timezone.utc).date()
+    problems, waiting, wrote = [], [], 0
+    settled = {True: 0, False: 0}  # 7-35 days old: has a transcript?
+    for item in items:
+        day = parsedate_to_datetime(item.findtext("pubDate")).date()
+        age = (today - day).days
+        if not 0 <= age <= days:
+            continue
+        guid = item.findtext("guid").strip()
+        title = item.findtext("title").strip()
+        if kind == "syntax":
+            title = NUMBERED.sub("", title, count=1)
+        try:
+            if guid not in done:
+                t = GETTERS[kind](item)
+                if len(t["body"]) < MIN_CHARS:
+                    raise ValueError(f"transcript is only {len(t['body'])} characters")
+                source = item.findtext("content:encoded", None, NS) or item.findtext("description", "")
+                path = folder / file_name(show, title, day, t.get("episode"))
+                if not dry_run:
+                    folder.mkdir(parents=True, exist_ok=True)
+                    if not path.exists():
+                        tmp = folder / ".partial"
+                        tmp.write_text(render(show, title, day, show_notes(source), t), encoding="utf-8")
+                        tmp.rename(path)
+                    with ledger.open("a") as f:
+                        f.write(f"{guid}\t{path.name}\n")
+                wrote += 1
+                print(f"{'would write' if dry_run else 'wrote'} {path.name}")
+                time.sleep(1)
+            has = True
+        except NoTranscript:
+            has = False
+            waiting.append(day)
+        except Exception as e:  # one bad episode must not stop the rest
+            problems.append(f"{show}: {title}: {type(e).__name__}: {e}")
+            continue
+        if 7 <= age <= 35:
+            settled[has] += 1
+
+    print(f"{show}: {wrote} new, {len(waiting)} without a transcript")
+    if settled[False] and not settled[True]:
+        problems.append(f"{show}: no transcripts for any episode 7-35 days old; the source may have changed")
+    return problems
+
+
+def self_test():
+    page, who, body = parse_syntax(
+        "# T\n\n[0:00](https://s.fm/show/1/a/transcript#t-0) **Wes Bos:** use #css and List<T>\n\n"
+        "[1:02](https://s.fm/show/1/a/transcript#t-62) **Wes Bos:** more\n\n"
+        "[1:09](https://s.fm/show/1/a/transcript#t-69) **CJ:** hi\n")
+    assert page == "https://s.fm/show/1/a/transcript" and who == ["Wes Bos", "CJ"]
+    assert body == "**[0:00] Wes Bos:** use \\#css and List\\<T>\n\n**[1:02]** more\n\n**[1:09] CJ:** hi"
+    srt = "1\n00:00:01,000 --> 00:00:02,000\nHello \nthere\n\n2\n00:00:50,000 --> 00:00:51,000\nend.\n\n3\n01:00:00,000 --> 01:00:01,000\nNew &amp; old\n"
+    assert parse_subtitles(srt) == "**[0:01]** Hello there end.\n\n**[1:00:00]** New & old"
+    assert parse_subtitles("WEBVTT\n\n00:05.000 --> 00:06.000\nHi") == "**[0:05]** Hi"
+    for t in ("1066: 8 New X", "1050 - 8 New X", "1017, 8 New X"):
+        assert NUMBERED.match(t)[1] == t[:4] and NUMBERED.sub("", t, count=1) == "8 New X"
+    assert file_name("S", 'A/B: "C#"?', "2026-01-02", None) == "S 2026-01-02 - A B C.md"
+    notes = show_notes('<p>Hi</p><ul><li><a href="#t=1">0:01</a> A<ul><li><a href="https://b.c">B</a></li></ul></li></ul><h3>Hit us up on Socials!</h3><p>x</p>')
+    assert notes == "Hi\n\n- 0:01 A\n  - [B](https://b.c)", repr(notes)
+    assert show_notes('<p>Hi</p><p><a href="#x">#x</a> <a href="#y">#y</a></p>') == "Hi"
+    print("ok")
+
+
+def main():
+    p = argparse.ArgumentParser(description="Archive podcast transcripts into the Obsidian vault.")
+    p.add_argument("--days", type=int, default=183, help="how far back to look (default 183)")
+    p.add_argument("--dry-run", action="store_true", help="fetch and report, write nothing")
+    p.add_argument("--test", action="store_true", help="run the built-in checks")
+    args = p.parse_args()
+    if args.test:
+        return self_test()
+
+    vault = Path(os.environ.get("OBSIDIAN_VAULT") or Path.home() / "Obsidian/Main")
+    if not (vault / "Reference").is_dir():
+        sys.exit(f"no vault at {vault}")
+    problems = []
+    for show, feed, kind in SHOWS:
+        try:
+            problems += sync(show, feed, kind, vault / "Reference/Feeds", args.days, args.dry_run)
+        except Exception as e:  # one dead feed must not stop the others
+            problems.append(f"{show}: {type(e).__name__}: {e}")
+    for problem in problems:
+        print(f"!! {problem}", file=sys.stderr)
+    sys.exit(1 if problems else 0)
+
+
+if __name__ == "__main__":
+    main()
